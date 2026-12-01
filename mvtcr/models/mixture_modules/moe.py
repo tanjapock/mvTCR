@@ -177,10 +177,12 @@ class MoEModel(VAEBaseModel):
                  conditional=None,
                  optimization_mode_params=None,
                  label_key=None,
-                 device=None
+                 device=None,
+                 geometry_target=None
                  ):
         super(MoEModel, self).__init__(adata, params_architecture, balanced_sampling, metadata,
-                                       conditional, optimization_mode_params, label_key, device)
+                                       conditional, optimization_mode_params, label_key, device,
+                                       geometry_target=geometry_target)
         self.model_type = 'moe'
 
         self.params_tcr['max_tcr_length'] = adata.obsm['alpha_seq'].shape[1]
@@ -245,7 +247,7 @@ class MoEModel(VAEBaseModel):
         with torch.no_grad():
             self.model = self.model.to(self.device)
             self.model.eval()
-            for rna, tcr, seq_len, _, labels, conditional in data_embed:
+            for rna, tcr, seq_len, _, labels, conditional, _ in data_embed:
                 rna = rna.to(self.device)
                 tcr = tcr.to(self.device)
 

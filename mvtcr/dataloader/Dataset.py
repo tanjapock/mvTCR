@@ -11,7 +11,8 @@ class JointDataset(torch.utils.data.Dataset):
 			tcr_length,
 			metadata,
 			labels=None,
-			conditional=None
+			conditional=None,
+			geometry=None
 	):
 		"""
 		:param rna_data: list of gene expressions, where each element is a numpy or sparse matrix of one dataset
@@ -20,6 +21,7 @@ class JointDataset(torch.utils.data.Dataset):
 		:param metadata: list of metadata
 		:param labels: list of labels
 		:param conditional: list of conditionales
+		:param geometry: None or array [n_cells, zdim], fixed target coordinates of the geometry regularization
 		"""
 		self.metadata = metadata.tolist()
 		self.tcr_length = torch.LongTensor(tcr_length)
@@ -41,6 +43,8 @@ class JointDataset(torch.utils.data.Dataset):
 		else:
 			self.labels = None
 
+		self.geometry = torch.FloatTensor(np.asarray(geometry)) if geometry is not None else None
+
 	def create_tensor(self, x):
 		if sparse.issparse(x):
 			x = x.todense()
@@ -52,20 +56,12 @@ class JointDataset(torch.utils.data.Dataset):
 		return len(self.rna_data)
 
 	def __getitem__(self, idx):
-		if self.labels is None:
-			if self.conditional is None:
-				return self.rna_data[idx], self.tcr_data[idx], self.tcr_length[idx], \
-					   self.metadata[idx], False, False
-			else:
-				return self.rna_data[idx], self.tcr_data[idx], self.tcr_length[idx], \
-					   self.metadata[idx], False, self.conditional[idx]
-		else:
-			if self.conditional is None:
-				return self.rna_data[idx], self.tcr_data[idx], self.tcr_length[idx], \
-					   self.metadata[idx], self.labels[idx], False
-			else:
-				return self.rna_data[idx], self.tcr_data[idx], self.tcr_length[idx], \
-					   self.metadata[idx], self.labels[idx], self.conditional[idx]
+		# False marks an unused slot, as before for labels and conditional
+		labels = self.labels[idx] if self.labels is not None else False
+		conditional = self.conditional[idx] if self.conditional is not None else False
+		geometry = self.geometry[idx] if self.geometry is not None else False
+		return self.rna_data[idx], self.tcr_data[idx], self.tcr_length[idx], \
+			   self.metadata[idx], labels, conditional, geometry
 
 
 class DeepTCRDataset(torch.utils.data.Dataset):

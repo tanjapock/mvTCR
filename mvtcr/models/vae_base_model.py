@@ -34,7 +34,8 @@ class VAEBaseModel(ABC):
 				 conditional=None,
 				 optimization_mode_params=None,
 				 label_key=None,
-				 device=None):
+				 device=None,
+				 geometry_target=None):
 		"""
 		VAE Base Model, used for both single and joint models
 		:param adata: list of adatas containing train and val set
@@ -42,6 +43,7 @@ class VAEBaseModel(ABC):
 		:param metadata: list of str, list of metadata that is needed, not really useful at the moment
 		:param balanced_sampling: None or str, indicate adata.obs column to balance
 		:param optimization_mode_params: dict carrying the mode specific parameters
+		:param geometry_target: None or str, key of adata.obsm with fixed target coordinates [n_cells, zdim].
 		"""
 		self.adata = adata
 		self.params_architecture = params_architecture
@@ -51,6 +53,7 @@ class VAEBaseModel(ABC):
 		self.optimization_mode_params = optimization_mode_params
 		self.label_key = label_key
 		self.device = device
+		self.geometry_target = geometry_target
 
 		self.params_tcr = None
 		self.params_rna = None
@@ -88,12 +91,18 @@ class VAEBaseModel(ABC):
 		self.loss_function_tcr = nn.CrossEntropyLoss(ignore_index=self.aa_to_id['_'])
 		self.loss_function_kld = KLD()
 		self.loss_function_class = nn.CrossEntropyLoss()
+		self.loss_function_geometry = nn.MSELoss()
 
 		# training params
 		self.batch_size = params_architecture['batch_size']
 		self.loss_weights = None
 		self.comet = None
 		self.kl_annealing_epochs = None
+		self.geometry_weight = 0.
+		self.geometry_annealing_epochs = None
+
+		if self.geometry_target is not None:
+			self.check_geometry_target(adata)
 
 		# Model
 		self.model_type = None
@@ -135,18 +144,35 @@ class VAEBaseModel(ABC):
 			metadata.append(balanced_sampling)
 		self.data_train, self.data_val = initialize_data_loader(adata, metadata, conditional, label_key,
 																balanced_sampling, self.batch_size,
-																beta_only=self.beta_only)
+																beta_only=self.beta_only,
+																geometry=self.geometry_target)
+
+	def check_geometry_target(self, adata):
+		"""Fail early instead of silently training against a misaligned or wrongly shaped target."""
+		key = self.geometry_target
+		if key not in adata.obsm:
+			raise KeyError(f'geometry_target "{key}" not found in adata.obsm.')
+		target = np.asarray(adata.obsm[key])
+		zdim = self.params_joint['zdim']
+		if target.ndim != 2 or target.shape != (adata.n_obs, zdim):
+			raise ValueError(f'adata.obsm["{key}"] has shape {target.shape}, expected ({adata.n_obs}, {zdim}) '
+							 f'(n_cells, zdim).')
+		if not np.isfinite(target).all():
+			raise ValueError(f'adata.obsm["{key}"] contains NaN or inf.')
 
 	def change_adata(self, new_adata):
 		self.adata = new_adata
 		self.aa_to_id = new_adata.uns['aa_to_id']
 		if self.balanced_sampling is not None and self.balanced_sampling not in self.metadata:
 			self.metadata.append(self.balanced_sampling)
+		if self.geometry_target is not None:
+			self.check_geometry_target(new_adata)
 
 		self.data_train, self.data_val = initialize_data_loader(new_adata, self.metadata, self.conditional,
 																self.label_key,
 																self.balanced_sampling, self.batch_size,
-																beta_only=self.beta_only)
+																beta_only=self.beta_only,
+																geometry=self.geometry_target)
 
 	def add_new_embeddings(self, num_new_embeddings):
 		cond_emb_tmp = self.model.cond_emb.weight.data
@@ -175,7 +201,9 @@ class VAEBaseModel(ABC):
 			  kl_annealing_epochs=None,
 			  early_stop=None,
 			  save_path='../saved_models/',
-			  comet=None):
+			  comet=None,
+			  geometry_weight=0.,
+			  geometry_annealing_epochs=None):
 		"""
 		Train the model for n_epochs
 		:param n_epochs: None or int, number of epochs to train, if None n_iters needs to be int
@@ -186,13 +214,20 @@ class VAEBaseModel(ABC):
 		:param early_stop: int, stop training after this number of epochs if val loss is not improving anymore
 		:param save_path: str, path to directory to save model
 		:param comet: None or comet_ml.Experiment object
+		:param geometry_weight: float, weight lambda of the geometry loss lambda * MSE(latent, target); needs
+			geometry_target in the constructor. 0 trains the unregularized model (the loss is still logged).
+		:param geometry_annealing_epochs: int or None, epochs of linear warmup of geometry_weight; None = constant
 		:return:
 		"""
 		self.batch_size = batch_size
 		self.loss_weights = loss_weights
 		self.comet = comet
 		self.kl_annealing_epochs = kl_annealing_epochs
+		self.geometry_weight = geometry_weight
+		self.geometry_annealing_epochs = geometry_annealing_epochs
 		assert 3 <= len(loss_weights) <= 4, 'Length of loss weights need to be either 3 or 4.'
+		if geometry_weight != 0 and self.geometry_target is None:
+			raise ValueError('geometry_weight is set, but the model was created without geometry_target.')
 
 		try:
 			os.makedirs(save_path)  # Create directory to prevent Error while saving model weights
@@ -240,10 +275,12 @@ class VAEBaseModel(ABC):
 		tcr_loss_total = []
 		kld_loss_total = []
 		cls_loss_total = []
+		geometry_loss_total = []
+		geometry_mse_total = []
 		ys = []
 		y_preds = []
 
-		for rna, tcr, seq_len, _, labels, conditional in data:
+		for rna, tcr, seq_len, _, labels, conditional, geometry in data:
 			if rna.shape[0] == 1 and phase == 'train':
 				continue  # BatchNorm cannot handle batches of size 1 during training phase
 			rna = rna.to(self.device)
@@ -267,6 +304,12 @@ class VAEBaseModel(ABC):
 				cls_loss_total.append(cls_loss)
 				ys.append(labels.detach())
 				y_preds.append(y_pred.detach())
+			if self.geometry_target is not None:
+				latent = self.model.get_latent_from_z(mu)
+				geometry_loss, geometry_mse = self.calculate_geometry_loss(latent, geometry.to(self.device), epoch)
+				loss = loss + geometry_loss
+				geometry_loss_total.append(geometry_loss)
+				geometry_mse_total.append(geometry_mse.detach())
 
 			if phase == 'train':
 				self.run_backward_pass(loss)
@@ -296,6 +339,10 @@ class VAEBaseModel(ABC):
 			ys = torch.cat(ys, dim=0)
 			y_preds = torch.cat(y_preds, dim=0)
 			summary_losses[f'{phase} CLS F1'] = f1_score(y_preds.argmax(1).detach().cpu(), ys.cpu(), average='weighted')
+		if self.geometry_target is not None:
+			# Geometry Loss: weighted term in the total loss; Geometry MSE: unweighted distance to the target
+			summary_losses[f'{phase} Geometry Loss'] = torch.stack(geometry_loss_total).mean().item()
+			summary_losses[f'{phase} Geometry MSE'] = torch.stack(geometry_mse_total).mean().item()
 
 		self.summary_losses = summary_losses
 
@@ -367,7 +414,7 @@ class VAEBaseModel(ABC):
 		with torch.no_grad():
 			self.model = self.model.to(self.device)
 			self.model.eval()
-			for rna, tcr, seq_len, _, labels, conditional in data_embed:
+			for rna, tcr, seq_len, _, labels, conditional, _ in data_embed:
 				rna = rna.to(self.device)
 				tcr = tcr.to(self.device)
 
@@ -407,7 +454,7 @@ class VAEBaseModel(ABC):
 		with torch.no_grad():
 			self.model = self.model.to(self.device)
 			self.model.eval()
-			for rna, tcr, seq_len, _, labels, conditional in data_embed:
+			for rna, tcr, seq_len, _, labels, conditional, _ in data_embed:
 				rna = rna.to(self.device)
 				tcr = tcr.to(self.device)
 
@@ -453,7 +500,7 @@ class VAEBaseModel(ABC):
 			self.model.eval()
 			self.supervised_model = self.supervised_model.to(self.device)
 			self.supervised_model.eval()
-			for rna, tcr, seq_len, _, labels, conditional in data_embed:
+			for rna, tcr, seq_len, _, labels, conditional, _ in data_embed:
 				rna = rna.to(self.device)
 				tcr = tcr.to(self.device)
 				seq_len = seq_len.to(self.device)
@@ -495,6 +542,24 @@ class VAEBaseModel(ABC):
 		#TODO check for ambiguity
 		raise NotImplementedError('Implement this in the different model versions')
 
+	def calculate_geometry_loss(self, latent, target, epoch):
+		"""
+		GRAE-style geometry regularization: pull the latent towards fixed precomputed coordinates
+		:param latent: latent of the batch [batch_size, zdim], as returned by get_latent
+		:param target: target coordinates of the same cells [batch_size, zdim]
+		:param epoch: current epoch as integer, for the warmup
+		:return: weighted loss (part of the total loss), unweighted MSE (for logging)
+		"""
+		mse = self.loss_function_geometry(latent, target)
+		weight = self.geometry_weight * self.get_geometry_annealing_factor(epoch)
+		return weight * mse, mse
+
+	def get_geometry_annealing_factor(self, epoch):
+		"""Linear warmup of the geometry weight, analogous to the KLD warmup; constant if no warmup is set."""
+		if not self.geometry_annealing_epochs:
+			return 1.0
+		return min(1.0, epoch / self.geometry_annealing_epochs)
+
 	def calculate_classification_loss(self, prediction, labels):
 		loss = self.loss_function_class(prediction, labels)
 		loss = self.params_supervised['loss_weights_sv'] * loss
@@ -531,6 +596,10 @@ class VAEBaseModel(ABC):
 					  'optimization_mode_params': self.optimization_mode_params,
 					  'label_key': self.label_key,
 					  'model_type': self.model_type,
+					  # recorded for traceability; load_model does not need them (no target at inference)
+					  'geometry_target': self.geometry_target,
+					  'geometry_weight': self.geometry_weight,
+					  'geometry_annealing_epochs': self.geometry_annealing_epochs,
 					  }
 		if self.supervised_model is not None:
 			model_file['supervised_model'] = self.supervised_model.state_dict()

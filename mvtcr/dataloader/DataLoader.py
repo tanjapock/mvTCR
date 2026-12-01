@@ -7,7 +7,7 @@ import random
 from mvtcr.dataloader.Dataset import JointDataset
 
 
-def create_datasets(adata, val_split, metadata=None, conditional=None, labels=None, beta_only=False):
+def create_datasets(adata, val_split, metadata=None, conditional=None, labels=None, beta_only=False, geometry=None):
     """
     Create torch Dataset, see above for the input
     :param adata: list of adatas
@@ -15,6 +15,7 @@ def create_datasets(adata, val_split, metadata=None, conditional=None, labels=No
     :param metadata:
     :param conditional:
     :param labels:
+    :param geometry: None or str, key of adata.obsm holding the fixed target coordinates of the geometry regularization
     :return: train_dataset, val_dataset, train_masks (for continuing training)
     """
     if metadata is None:
@@ -61,10 +62,19 @@ def create_datasets(adata, val_split, metadata=None, conditional=None, labels=No
         conditional_train = None
         conditional_val = None
 
+    if geometry is not None:
+        # obsm rows are aligned with adata.obs, so the train/val split carries over to the targets
+        geometry_target = np.asarray(adata.obsm[geometry], dtype=np.float32)
+        geometry_train = geometry_target[train_mask]
+        geometry_val = geometry_target[~train_mask]
+    else:
+        geometry_train = None
+        geometry_val = None
+
     train_dataset = JointDataset(rna_train, tcr_train, tcr_length_train, metadata_train,
-                                 labels_train, conditional_train)
+                                 labels_train, conditional_train, geometry_train)
     val_dataset = JointDataset(rna_val, tcr_val, tcr_length_val, metadata_val,
-                               labels_val, conditional_val)
+                               labels_val, conditional_val, geometry_val)
 
     return train_dataset, val_dataset, train_mask
 
@@ -76,9 +86,10 @@ def seed_worker(worker_id):
 
 
 # <- functions for the main data loader ->
-def initialize_data_loader(adata, metadata, conditional, label_key, balanced_sampling, batch_size, beta_only=False):
+def initialize_data_loader(adata, metadata, conditional, label_key, balanced_sampling, batch_size, beta_only=False,
+                           geometry=None):
     train_datasets, val_datasets, train_mask = create_datasets(adata, 'set', metadata, conditional, label_key,
-                                                               beta_only=beta_only)
+                                                               beta_only=beta_only, geometry=geometry)
 
     if balanced_sampling is None:
         train_loader = DataLoader(train_datasets, batch_size=batch_size, shuffle=True, worker_init_fn=seed_worker)
