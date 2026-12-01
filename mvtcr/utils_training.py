@@ -64,12 +64,13 @@ def load_data(source='10x'):
 @check_if_input_is_mudata
 def load_model(adata, path_model):
     available_gpu = torch.cuda.is_available()
+    device = torch.device('cuda' if available_gpu else 'cpu')
 
     if available_gpu:
-        model_file = torch.load(path_model)
+        model_file = torch.load(path_model, weights_only=False)
     else:
         print('Warning: cuda not available, loading model on CPU')
-        model_file = torch.load(path_model, map_location=torch.device('cpu'))
+        model_file = torch.load(path_model, map_location=device, weights_only=False)
 
     params_architecture = model_file['params_architecture']
     balanced_sampling = model_file['balanced_sampling']
@@ -82,10 +83,16 @@ def load_model(adata, path_model):
     model = model_class(adata, params_architecture, balanced_sampling, metadata, conditional,
                         optimization_mode_params, label_key)
     
-    if available_gpu:
-        model.load(path_model)
-    else:
-        model.load(path_model, map_location=torch.device('cpu'))
+    # as in VAEBaseModel.load, which cannot read the checkpoint because of torch.load's weights_only default
+    model.model.load_state_dict(model_file['state_dict'], strict=False)
+    model.model.to(device)
+    model.model.eval()
+    if 'supervised_model' in model_file:
+        model.supervised_model.load_state_dict(model_file['supervised_model'], strict=True)
+        model.supervised_model.to(device)
+    model._train_history = model_file['train_history']
+    model._val_history = model_file['val_history']
+    model.aa_to_id = model_file['aa_to_id']
         
     return model
 
